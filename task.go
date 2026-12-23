@@ -39,26 +39,14 @@ type MatchingTask struct {
 
 // Run runs Task
 func (e *Executor) Run(ctx context.Context, calls ...*Call) error {
-	// check if given tasks exist
-	for _, call := range calls {
-		task, err := e.GetTask(call)
-		if err != nil {
-			if _, ok := err.(*errors.TaskNotFoundError); ok {
-				if _, err := e.ListTasks(ListOptions{ListOnlyTasksWithDescriptions: true}); err != nil {
-					return err
-				}
-			}
-			return err
-		}
-
-		if task.Internal {
-			if _, ok := err.(*errors.TaskNotFoundError); ok {
-				if _, err := e.ListTasks(ListOptions{ListOnlyTasksWithDescriptions: true}); err != nil {
-					return err
-				}
-			}
-			return &errors.TaskInternalError{TaskName: call.Task}
-		}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.Engine != nil || e.Dry {
+		ctx = withExecutionGraph(ctx)
+	}
+	if err := e.ValidateCalls(calls...); err != nil {
+		return err
 	}
 
 	if e.Summary {
@@ -73,8 +61,19 @@ func (e *Executor) Run(ctx context.Context, calls ...*Call) error {
 		return nil
 	}
 
+	if e.Engine == nil && !e.Dry {
+		for t := range e.Taskfile.Tasks.Values(nil) {
+			if t.Ready != nil {
+				if err := e.checkNativeTargets(calls); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+
 	// Prompt for all required vars from deps upfront (parallel execution)
-	if err := e.promptDepsVars(calls); err != nil {
+	if err := e.promptDepsVars(ctx, calls); err != nil {
 		return err
 	}
 
@@ -83,6 +82,7 @@ func (e *Executor) Run(ctx context.Context, calls ...*Call) error {
 		return err
 	}
 
+	watchCtx := ctx
 	g := &errgroup.Group{}
 	if e.Failfast {
 		g, ctx = errgroup.WithContext(ctx)
@@ -101,7 +101,7 @@ func (e *Executor) Run(ctx context.Context, calls ...*Call) error {
 	}
 
 	if len(watchCalls) > 0 {
-		return e.watchTasks(watchCalls...)
+		return e.watchTasks(watchCtx, watchCalls...)
 	}
 
 	return nil
@@ -114,7 +114,7 @@ func (e *Executor) splitRegularAndWatchCalls(calls ...*Call) (regularCalls []*Ca
 			return nil, nil, err
 		}
 
-		if e.Watch || t.Watch {
+		if !e.Dry && (e.Watch || t.Watch) {
 			watchCalls = append(watchCalls, c)
 		} else {
 			regularCalls = append(regularCalls, c)
@@ -124,7 +124,10 @@ func (e *Executor) splitRegularAndWatchCalls(calls ...*Call) (regularCalls []*Ca
 }
 
 // RunTask runs a task by its name
-func (e *Executor) RunTask(ctx context.Context, call *Call) error {
+func (e *Executor) RunTask(ctx context.Context, call *Call) (result error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Inject prompted vars into call if available
 	if e.promptedVars != nil {
 		if call.Vars == nil {
@@ -142,9 +145,25 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 	if err != nil {
 		return err
 	}
+	report := e.Engine != nil && !e.Dry
+	if report {
+		if ctx.Value(executionKey{}) == nil {
+			ctx = withExecutionGraph(ctx)
+		}
+		name := t.FullName
+		defer func() {
+			if report {
+				e.finishTask(ctx, name, false, result)
+			}
+		}()
+	}
 	if !shouldRunOnCurrentPlatform(t.Platforms) {
 		e.Logger.VerboseOutf(logger.Yellow, `task: %q not for current platform - ignored\n`, call.Task)
 		return nil
+	}
+
+	if t.Ready != nil && e.Engine == nil && !e.Dry {
+		return &ReadinessRequiresEngineError{Task: t.FullName}
 	}
 
 	// Check required vars early (before template compilation) if we can't prompt.
@@ -155,19 +174,24 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 		}
 	}
 
-	t, err = e.CompiledTask(call)
-	if err != nil {
-		return err
+	if !e.Dry {
+		t, err = e.compiledTask(ctx, call, true)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Check if condition after CompiledTask so dynamic variables are resolved
-	if strings.TrimSpace(t.If) != "" {
+	if !e.Dry && strings.TrimSpace(t.If) != "" {
 		if err := execext.RunCommand(ctx, &execext.RunCommandOptions{
 			Command:   t.If,
 			Dir:       t.Dir,
 			Env:       env.Get(t),
 			Coreutils: e.coreutils,
 		}); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			e.Logger.VerboseOutf(logger.Yellow, "task: if condition not met - skipped: %q\n", call.Task)
 			return nil
 		}
@@ -180,7 +204,7 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 	}
 	if prompted {
 		// Recompile with the new vars
-		t, err = e.FastCompiledTask(call)
+		t, err = e.compiledTask(ctx, call, true)
 		if err != nil {
 			return err
 		}
@@ -201,16 +225,32 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 		}
 	}
 
-	release := e.acquireConcurrencyLimit()
+	release, err := e.acquireConcurrencyLimit(ctx)
+	if err != nil {
+		return err
+	}
 	defer release()
 
-	if err = e.startExecution(ctx, t, func(ctx context.Context) error {
+	report = false
+	if err = e.startExecution(ctx, t, func(ctx context.Context) (outcome error) {
+		blocked := false
+		if e.Engine != nil && !e.Dry {
+			defer func() { e.finishTask(ctx, t.FullName, blocked, outcome) }()
+			if len(t.Deps) != 0 {
+				names := make([]string, len(t.Deps))
+				for i, dep := range t.Deps {
+					names[i] = dep.Task
+				}
+				e.Engine.State(t.FullName, "waiting", strings.Join(names, ", "))
+			}
+		}
 		e.Logger.VerboseErrf(logger.Magenta, "task: %q started\n", call.Task)
 		if err := e.runDeps(ctx, t); err != nil {
+			blocked = true
 			return err
 		}
 
-		skipFingerprinting := e.ForceAll || (!call.Indirect && e.Force)
+		skipFingerprinting := e.Dry || e.ForceAll || (!call.Indirect && e.Force)
 		if !skipFingerprinting {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -250,19 +290,22 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 			}
 		}
 
-		if err := e.mkdir(t); err != nil {
-			e.Logger.Errf(logger.Red, "task: cannot make directory %q: %v\n", t.Dir, err)
+		if !e.Dry {
+			if err := e.mkdir(t); err != nil {
+				e.Logger.Errf(logger.Red, "task: cannot make directory %q: %v\n", t.Dir, err)
+			}
 		}
 
 		var deferredExitCode uint8
+		final := t.FinalCommand(shouldRunOnCurrentPlatform)
 
 		for i := range t.Cmds {
 			if t.Cmds[i].Defer {
-				defer e.runDeferred(t, call, i, t.Vars, &deferredExitCode)
+				defer e.runDeferred(ctx, t, call, i, t.Vars, &deferredExitCode)
 				continue
 			}
 
-			if err := e.runCommand(ctx, t, call, i); err != nil {
+			if err := e.runCommand(ctx, t, call, i, t.Cmds[i] == final); err != nil {
 				if err2 := e.statusOnError(t); err2 != nil {
 					e.Logger.VerboseErrf(logger.Yellow, "task: error cleaning status on error: %v\n", err2)
 				}
@@ -352,7 +395,7 @@ func (e *Executor) runDep(ctx context.Context, t *ast.Task, d *ast.Dep) error {
 		defer cancel()
 	}
 
-	if strings.TrimSpace(d.If) != "" {
+	if !e.Dry && strings.TrimSpace(d.If) != "" {
 		if err := execext.RunCommand(ctx, &execext.RunCommandOptions{
 			Command:   d.If,
 			Dir:       t.Dir,
@@ -361,6 +404,9 @@ func (e *Executor) runDep(ctx context.Context, t *ast.Task, d *ast.Dep) error {
 		}); err != nil {
 			if timedOut(ctx, timeout) {
 				return timeout
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 			e.Logger.VerboseOutf(logger.Yellow, "task: [%s] if condition not met - dependency %q skipped\n", t.Name(), d.Task)
 			return nil
@@ -378,8 +424,8 @@ func (e *Executor) runDep(ctx context.Context, t *ast.Task, d *ast.Dep) error {
 	return err
 }
 
-func (e *Executor) runDeferred(t *ast.Task, call *Call, i int, vars *ast.Vars, deferredExitCode *uint8) {
-	ctx, cancel := context.WithCancel(context.Background())
+func (e *Executor) runDeferred(parent context.Context, t *ast.Task, call *Call, i int, vars *ast.Vars, deferredExitCode *uint8) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	defer cancel()
 
 	cmd := t.Cmds[i]
@@ -397,12 +443,15 @@ func (e *Executor) runDeferred(t *ast.Task, call *Call, i int, vars *ast.Vars, d
 	cmd.If = templater.ReplaceWithExtra(cmd.If, cache, extra)
 	cmd.Vars = templater.ReplaceVarsWithExtra(cmd.Vars, cache, extra)
 
-	if err := e.runCommand(ctx, t, call, i); err != nil {
+	if err := e.runCommand(ctx, t, call, i, false); err != nil {
 		e.Logger.VerboseErrf(logger.Yellow, "task: ignored error in deferred cmd: %s\n", err.Error())
 	}
 }
 
-func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i int) error {
+func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i int, final bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cmd := t.Cmds[i]
 
 	// In place before the if condition, which would otherwise run unbounded.
@@ -415,7 +464,7 @@ func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i in
 	}
 
 	// Check if condition for any command type
-	if strings.TrimSpace(cmd.If) != "" {
+	if !e.Dry && strings.TrimSpace(cmd.If) != "" {
 		if err := execext.RunCommand(ctx, &execext.RunCommandOptions{
 			Command:   cmd.If,
 			Dir:       t.Dir,
@@ -424,6 +473,12 @@ func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i in
 		}); err != nil {
 			if timedOut(ctx, timeout) {
 				return timeout
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if final && t.Ready != nil {
+				return fmt.Errorf("task: %q: ready command skipped by its if condition", t.FullName)
 			}
 			e.Logger.VerboseOutf(logger.Yellow, "task: [%s] if condition not met - skipped\n", t.Name())
 			return nil
@@ -450,8 +505,10 @@ func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i in
 			return nil
 		}
 
+		var announcement string
 		if e.Verbose || (!call.Silent && !cmd.Silent && !t.IsSilent() && !e.Taskfile.Silent && !e.Silent) {
-			e.Logger.Errf(logger.Green, "task: [%s] %s\n", t.Name(), cmd.LogCmd)
+			announcement = fmt.Sprintf("task: [%s] %s", t.Name(), cmd.LogCmd)
+			e.Logger.Errf(logger.Green, "%s\n", announcement)
 		}
 
 		if e.Dry {
@@ -469,17 +526,34 @@ func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i in
 		}
 		stdOut, stdErr, closer := outputWrapper.WrapWriter(e.Stdout, e.Stderr, t.Prefix, outputTemplater)
 
-		err = execext.RunCommand(ctx, &execext.RunCommandOptions{
-			Command:   cmd.Cmd,
-			Dir:       t.Dir,
-			Env:       env.Get(t),
-			PosixOpts: slicesext.UniqueJoin(e.Taskfile.Set, t.Set, cmd.Set),
-			BashOpts:  slicesext.UniqueJoin(e.Taskfile.Shopt, t.Shopt, cmd.Shopt),
-			Stdin:     e.Stdin,
-			Stdout:    stdOut,
-			Stderr:    stdErr,
-			Coreutils: e.coreutils,
-		})
+		command := Command{
+			Task:         t.FullName,
+			Announcement: announcement,
+			Script:       cmd.Cmd,
+			Dir:          t.Dir,
+			Env:          env.Get(t),
+			PosixOpts:    slicesext.UniqueJoin(e.Taskfile.Set, t.Set, cmd.Set),
+			BashOpts:     slicesext.UniqueJoin(e.Taskfile.Shopt, t.Shopt, cmd.Shopt),
+			Stdout:       stdOut,
+			Stderr:       stdErr,
+			Coreutils:    string(e.coreutils),
+			Final:        final,
+			Deferred:     cmd.Defer,
+			Interactive:  t.Interactive,
+		}
+		if final {
+			command.Ready = t.Ready
+		}
+		if err = ctx.Err(); err == nil {
+			if e.Engine != nil {
+				err = e.Engine.Execute(ctx, command)
+			} else {
+				err = RunShell(ctx, command, e.Stdin)
+			}
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
 		if closeErr := closer(err); closeErr != nil {
 			e.Logger.Errf(logger.Red, "task: unable to close writer: %v\n", closeErr)
 		}
@@ -515,8 +589,47 @@ func timedOut(ctx context.Context, timeout *errors.TaskTimeoutError) bool {
 // executionState is the outcome of a task execution, shared with the callers
 // that join it. err is written before done is closed; read it only once closed.
 type executionState struct {
-	done chan struct{}
-	err  error
+	done    chan struct{}
+	err     error
+	waiting map[*executionState]int
+}
+
+type executionKey struct{}
+
+type executionScope struct {
+	ready   map[string]*executionState
+	current *executionState
+}
+
+func withExecutionGraph(ctx context.Context) context.Context {
+	return context.WithValue(ctx, executionKey{}, executionScope{ready: make(map[string]*executionState)})
+}
+
+// Joining an existing execution can create a cycle even between parallel branches.
+// Traverse only active waits, under executionHashesMutex.
+func (s *executionState) waitsFor(target *executionState, visited map[*executionState]bool) bool {
+	if s == target {
+		return true
+	}
+	if visited[s] {
+		return false
+	}
+	visited[s] = true
+	for other := range s.waiting {
+		if other.waitsFor(target, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Executor) endWait(parent, child *executionState) {
+	e.executionHashesMutex.Lock()
+	defer e.executionHashesMutex.Unlock()
+	parent.waiting[child]--
+	if parent.waiting[child] == 0 {
+		delete(parent.waiting, child)
+	}
 }
 
 func (e *Executor) startExecution(ctx context.Context, t *ast.Task, execute func(ctx context.Context) error) error {
@@ -525,14 +638,35 @@ func (e *Executor) startExecution(ctx context.Context, t *ast.Task, execute func
 		return err
 	}
 
-	if h == "" || t.Watch {
+	scope, _ := ctx.Value(executionKey{}).(executionScope)
+	hashes := e.executionHashes
+	if t.Ready != nil && scope.ready != nil {
+		hashes = scope.ready
+		h = t.FullName
+	} else if h == "" || t.Watch {
 		return execute(ctx)
 	}
 
 	e.executionHashesMutex.Lock()
+	state, joined := hashes[h]
+	if !joined {
+		state = &executionState{done: make(chan struct{})}
+		hashes[h] = state
+	}
+	if parent := scope.current; parent != nil {
+		if joined && state.waitsFor(parent, make(map[*executionState]bool)) {
+			e.executionHashesMutex.Unlock()
+			return fmt.Errorf("task: cyclic dependency on %q", t.FullName)
+		}
+		if parent.waiting == nil {
+			parent.waiting = make(map[*executionState]int)
+		}
+		parent.waiting[state]++
+		defer e.endWait(parent, state)
+	}
+	e.executionHashesMutex.Unlock()
 
-	if other, ok := e.executionHashes[h]; ok {
-		e.executionHashesMutex.Unlock()
+	if joined {
 		e.Logger.VerboseErrf(logger.Magenta, "task: skipping execution of task: %s\n", h)
 
 		// Release our execution slot to avoid blocking other tasks while we wait
@@ -542,16 +676,16 @@ func (e *Executor) startExecution(ctx context.Context, t *ast.Task, execute func
 		// A finished execution wins even if our context is done: there is
 		// nothing left to wait for, and select would otherwise pick at random.
 		select {
-		case <-other.done:
-			return other.err
+		case <-state.done:
+			return state.err
 		default:
 		}
 
 		select {
-		case <-other.done:
+		case <-state.done:
 			// Its outcome is ours. Returning nil would hide an execution that
 			// failed, or that another caller's timeout killed.
-			return other.err
+			return state.err
 		case <-ctx.Done():
 			// We did not start it, so we can only stop waiting. Report the cause
 			// so that our own timeout surfaces as one.
@@ -559,12 +693,9 @@ func (e *Executor) startExecution(ctx context.Context, t *ast.Task, execute func
 		}
 	}
 
-	state := &executionState{done: make(chan struct{})}
-	e.executionHashes[h] = state
-	e.executionHashesMutex.Unlock()
-
 	defer close(state.done)
-	state.err = execute(ctx)
+	scope.current = state
+	state.err = execute(context.WithValue(ctx, executionKey{}, scope))
 	return state.err
 }
 
@@ -613,6 +744,25 @@ func (e *Executor) FindMatchingTasks(call *Call) ([]*MatchingTask, error) {
 		}
 	}
 	return matchingTasks, nil
+}
+
+// ValidateCalls checks top-level targets and prints Task's suggestions for unknown names.
+func (e *Executor) ValidateCalls(calls ...*Call) error {
+	for _, call := range calls {
+		t, err := e.GetTask(call)
+		if err != nil {
+			if _, missing := err.(*errors.TaskNotFoundError); missing {
+				if _, listErr := e.ListTasks(ListOptions{ListOnlyTasksWithDescriptions: true}); listErr != nil {
+					return listErr
+				}
+			}
+			return err
+		}
+		if t.Internal {
+			return &errors.TaskInternalError{TaskName: call.Task}
+		}
+	}
+	return nil
 }
 
 // GetTask will return the task with the name matching the given call from the taskfile.

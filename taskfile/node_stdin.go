@@ -11,6 +11,7 @@ import (
 // A StdinNode is a node that reads a taskfile from the standard input stream.
 type StdinNode struct {
 	*baseNode
+	Reader io.Reader
 }
 
 func NewStdinNode(dir string) (*StdinNode, error) {
@@ -28,6 +29,9 @@ func (node *StdinNode) Remote() bool {
 }
 
 func (node *StdinNode) Read() ([]byte, error) {
+	if node.Reader != nil {
+		return io.ReadAll(node.Reader)
+	}
 	return io.ReadAll(os.Stdin)
 }
 

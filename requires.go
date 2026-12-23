@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"slices"
 
 	"github.com/elliotchance/orderedmap/v3"
@@ -13,7 +14,7 @@ import (
 )
 
 func (e *Executor) canPrompt() bool {
-	return e.Interactive && (e.AssumeTerm || term.IsTerminal())
+	return !e.Dry && e.Interactive && (e.AssumeTerm || term.IsTerminal())
 }
 
 func (e *Executor) newPrompter() *input.Prompter {
@@ -28,7 +29,7 @@ func (e *Executor) newPrompter() *input.Prompter {
 // variables, and prompts for them upfront. This is used for deps which execute
 // in parallel, so all prompts must happen before execution to avoid interleaving.
 // Prompted values are stored in e.promptedVars for injection into task calls.
-func (e *Executor) promptDepsVars(calls []*Call) error {
+func (e *Executor) promptDepsVars(ctx context.Context, calls []*Call) error {
 	if !e.canPrompt() {
 		return nil
 	}
@@ -57,7 +58,7 @@ func (e *Executor) promptDepsVars(calls []*Call) error {
 			// Resolve once per call, using the compiler's existing shell cache.
 			// Some shell variables need the answers we haven't prompted for yet;
 			// retain the fast prompt fallback when early evaluation fails.
-			if evaluated, err := e.Compiler.GetVariables(t, call); err == nil {
+			if evaluated, err := e.Compiler.getVariables(ctx, t, call, true); err == nil {
 				vars = evaluated
 			}
 			break

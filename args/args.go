@@ -10,17 +10,13 @@ import (
 	"github.com/go-task/task/v3/taskfile/ast"
 )
 
-// Get fetches the remaining arguments after CLI parsing and splits them into
-// two groups: the arguments before the double dash (--) and the arguments after
-// the double dash.
-func Get() ([]string, []string, error) {
-	args := pflag.Args()
-	doubleDashPos := pflag.CommandLine.ArgsLenAtDash()
-
-	if doubleDashPos == -1 {
-		return args, nil, nil
+// Get splits positional arguments at the first literal double dash.
+func Get(fs *pflag.FlagSet) ([]string, []string) {
+	args := fs.Args()
+	if pos := fs.ArgsLenAtDash(); pos >= 0 {
+		return args[:pos], args[pos:]
 	}
-	return args[:doubleDashPos], args[doubleDashPos:], nil
+	return args, nil
 }
 
 // Parse parses command line argument: tasks and global variables

@@ -48,56 +48,62 @@ func None() PrintFunc {
 	return c.FprintfFunc()
 }
 
+func colored(attrs ...color.Attribute) *color.Color {
+	c := color.New(attrs...)
+	c.EnableColor()
+	return c
+}
+
 func Default() PrintFunc {
-	return color.New(attrsReset...).FprintfFunc()
+	return colored(attrsReset...).FprintfFunc()
 }
 
 func Blue() PrintFunc {
-	return color.New(attrsFgBlue...).FprintfFunc()
+	return colored(attrsFgBlue...).FprintfFunc()
 }
 
 func Green() PrintFunc {
-	return color.New(attrsFgGreen...).FprintfFunc()
+	return colored(attrsFgGreen...).FprintfFunc()
 }
 
 func Cyan() PrintFunc {
-	return color.New(attrsFgCyan...).FprintfFunc()
+	return colored(attrsFgCyan...).FprintfFunc()
 }
 
 func Yellow() PrintFunc {
-	return color.New(attrsFgYellow...).FprintfFunc()
+	return colored(attrsFgYellow...).FprintfFunc()
 }
 
 func Magenta() PrintFunc {
-	return color.New(attrsFgMagenta...).FprintfFunc()
+	return colored(attrsFgMagenta...).FprintfFunc()
 }
 
 func Red() PrintFunc {
-	return color.New(attrsFgRed...).FprintfFunc()
+	return colored(attrsFgRed...).FprintfFunc()
 }
 
 func BrightBlue() PrintFunc {
-	return color.New(attrsFgHiBlue...).FprintfFunc()
+	return colored(attrsFgHiBlue...).FprintfFunc()
 }
 
 func BrightGreen() PrintFunc {
-	return color.New(attrsFgHiGreen...).FprintfFunc()
+	return colored(attrsFgHiGreen...).FprintfFunc()
 }
 
 func BrightCyan() PrintFunc {
-	return color.New(attrsFgHiCyan...).FprintfFunc()
+	return colored(attrsFgHiCyan...).FprintfFunc()
 }
 
 func BrightYellow() PrintFunc {
-	return color.New(attrsFgHiYellow...).FprintfFunc()
+	return colored(attrsFgHiYellow...).FprintfFunc()
 }
 
 func BrightMagenta() PrintFunc {
-	return color.New(attrsFgHiMagenta...).FprintfFunc()
+	return colored(attrsFgHiMagenta...).FprintfFunc()
 }
 
 func BrightRed() PrintFunc {
-	return color.New(attrsFgHiRed...).FprintfFunc()
+	return colored(attrsFgHiRed...).FprintfFunc()
 }
 
 func envColor(name string, defaultColor color.Attribute) []color.Attribute {

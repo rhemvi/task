@@ -30,6 +30,8 @@ Continue?`
 Continue?`
 )
 
+var ErrRemoteTaskfile = errors.New("task: remote Taskfile requires remote or cached resolution")
+
 type (
 	// DebugFunc is a function that can be called to log debug messages.
 	DebugFunc func(string)
@@ -87,6 +89,17 @@ func (r *Reader) Options(opts ...ReaderOption) {
 	}
 }
 
+// ReadLocal stops at any remote reference rather than validating against a partial or stale graph.
+func (r *Reader) ReadLocal(ctx context.Context, node Node) (*ast.TaskfileGraph, error) {
+	if _, remote := node.(RemoteNode); remote {
+		return nil, ErrRemoteTaskfile
+	}
+	if err := r.include(ctx, node, true); err != nil {
+		return nil, err
+	}
+	return r.graph, nil
+}
+
 // Read will read the Taskfile defined by the [Reader]'s [Node] and recurse
 // through any [ast.Includes] it finds, reading each included Taskfile and
 // building an [ast.TaskfileGraph] as it goes. If any errors occur, they will be
@@ -99,7 +112,7 @@ func (r *Reader) Read(ctx context.Context, node Node) (*ast.TaskfileGraph, error
 		}
 	}()
 
-	if err := r.include(ctx, node); err != nil {
+	if err := r.include(ctx, node, false); err != nil {
 		return nil, err
 	}
 
@@ -138,7 +151,7 @@ func (r *Reader) isTrusted(uri string) bool {
 	})
 }
 
-func (r *Reader) include(ctx context.Context, node Node) error {
+func (r *Reader) include(ctx context.Context, node Node, localOnly bool) error {
 	// Create a new vertex for the Taskfile
 	vertex := &ast.TaskfileVertex{
 		URI:      node.Location(),
@@ -203,6 +216,9 @@ func (r *Reader) include(ctx context.Context, node Node) error {
 				return err
 			}
 
+			if localOnly && IsRemoteEntrypoint(entrypoint) {
+				return ErrRemoteTaskfile
+			}
 			includeNode, err := NewNode(entrypoint, include.Dir, r.insecure,
 				WithParent(node),
 				WithChecksum(include.Checksum),
@@ -228,7 +244,7 @@ func (r *Reader) include(ctx context.Context, node Node) error {
 			}
 
 			// Recurse into the included Taskfile
-			if err := r.include(ctx, includeNode); err != nil {
+			if err := r.include(ctx, includeNode, localOnly); err != nil {
 				return err
 			}
 

@@ -145,7 +145,7 @@ func (e *Executor) ToEditorOutput(tasks []*ast.Task, noStatus bool, nested bool)
 		g.Go(func() error {
 			editorTask := editors.NewTask(tasks[i])
 
-			if noStatus {
+			if noStatus || e.Dry {
 				editorTasks[i] = editorTask
 				return nil
 			}

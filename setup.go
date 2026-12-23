@@ -24,17 +24,33 @@ import (
 )
 
 func (e *Executor) Setup() error {
+	return e.setup(context.Background(), false)
+}
+
+// SetupLocal loads only the definitions needed to resolve targets and format diagnostics.
+func (e *Executor) SetupLocal(ctx context.Context) error {
+	e.Dry = true
+	e.Verbose = false
+	return e.setup(ctx, true)
+}
+
+func (e *Executor) setup(ctx context.Context, localOnly bool) error {
 	e.setupLogger()
 	automaticOverride := discoversTaskfile(e.Entrypoint)
 	node, err := e.getRootNode()
 	if err != nil {
 		return err
 	}
-	if err := e.setupTempDir(); err != nil {
+	if !localOnly {
+		if err := e.setupTempDir(); err != nil {
+			return err
+		}
+	}
+	if err := e.readTaskfile(ctx, node, automaticOverride, localOnly); err != nil {
 		return err
 	}
-	if err := e.readTaskfile(node, automaticOverride); err != nil {
-		return err
+	if localOnly {
+		return e.setupCompiler()
 	}
 	if err := e.setupCoreutils(); err != nil {
 		return err
@@ -81,13 +97,16 @@ func (e *Executor) getRootNode() (taskfile.Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if stdin, ok := node.(*taskfile.StdinNode); ok {
+		stdin.Reader = e.Stdin
+	}
 	e.Dir = node.Dir()
 	e.Entrypoint = node.Location()
 	return node, err
 }
 
-func (e *Executor) readTaskfile(node taskfile.Node, automaticOverride bool) error {
-	ctx, cf := context.WithTimeout(context.Background(), e.Timeout)
+func (e *Executor) readTaskfile(ctx context.Context, node taskfile.Node, automaticOverride, localOnly bool) error {
+	ctx, cf := context.WithTimeout(ctx, e.Timeout)
 	defer cf()
 	debugFunc := func(s string) {
 		e.Logger.VerboseOutf(logger.Magenta, s)
@@ -98,8 +117,8 @@ func (e *Executor) readTaskfile(node taskfile.Node, automaticOverride bool) erro
 	reader := taskfile.NewReader(
 		taskfile.WithAutomaticOverride(automaticOverride),
 		taskfile.WithInsecure(e.Insecure),
-		taskfile.WithDownload(e.Download),
-		taskfile.WithOffline(e.Offline),
+		taskfile.WithDownload(e.Download && !e.Dry),
+		taskfile.WithOffline(e.Offline || e.Dry),
 		taskfile.WithTrustedHosts(e.TrustedHosts),
 		taskfile.WithTempDir(e.TempDir.Remote),
 		taskfile.WithCacheExpiryDuration(e.CacheExpiryDuration),
@@ -110,7 +129,11 @@ func (e *Executor) readTaskfile(node taskfile.Node, automaticOverride bool) erro
 		taskfile.WithDebugFunc(debugFunc),
 		taskfile.WithPromptFunc(promptFunc),
 	)
-	graph, err := reader.Read(ctx, node)
+	read := reader.Read
+	if localOnly {
+		read = reader.ReadLocal
+	}
+	graph, err := read(ctx, node)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return &errors.TaskfileNetworkTimeoutError{URI: node.Location(), Timeout: e.Timeout}
@@ -259,7 +282,7 @@ func (e *Executor) readDotEnvFiles() error {
 		return nil
 	}
 
-	vars, err := e.Compiler.GetTaskfileVariables()
+	vars, err := e.Compiler.getVariables(context.Background(), nil, nil, !e.Dry)
 	if err != nil {
 		return err
 	}

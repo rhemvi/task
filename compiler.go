@@ -38,18 +38,18 @@ type Compiler struct {
 }
 
 func (c *Compiler) GetTaskfileVariables() (*ast.Vars, error) {
-	return c.getVariables(nil, nil, true)
+	return c.getVariables(context.Background(), nil, nil, true)
 }
 
 func (c *Compiler) GetVariables(t *ast.Task, call *Call) (*ast.Vars, error) {
-	return c.getVariables(t, call, true)
+	return c.getVariables(context.Background(), t, call, true)
 }
 
 func (c *Compiler) FastGetVariables(t *ast.Task, call *Call) (*ast.Vars, error) {
-	return c.getVariables(t, call, false)
+	return c.getVariables(context.Background(), t, call, false)
 }
 
-func (c *Compiler) getVariables(t *ast.Task, call *Call, evaluateShVars bool) (*ast.Vars, error) {
+func (c *Compiler) getVariables(ctx context.Context, t *ast.Task, call *Call, evaluateShVars bool) (*ast.Vars, error) {
 	result := env.GetEnviron()
 	specialVars, err := c.getSpecialVars(t, call)
 	if err != nil {
@@ -90,7 +90,7 @@ func (c *Compiler) getVariables(t *ast.Task, call *Call, evaluateShVars bool) (*
 				return nil
 			}
 			// If the variable is dynamic, we need to resolve it first
-			static, err := c.HandleDynamicVar(newVar, dir, env.GetFromVars(result))
+			static, err := c.handleDynamicVar(ctx, newVar, dir, env.GetFromVars(result))
 			if err != nil {
 				return err
 			}
@@ -155,6 +155,10 @@ func (c *Compiler) getVariables(t *ast.Task, call *Call, evaluateShVars bool) (*
 }
 
 func (c *Compiler) HandleDynamicVar(v ast.Var, dir string, e []string) (string, error) {
+	return c.handleDynamicVar(context.Background(), v, dir, e)
+}
+
+func (c *Compiler) handleDynamicVar(ctx context.Context, v ast.Var, dir string, e []string) (string, error) {
 	c.muDynamicCache.Lock()
 	defer c.muDynamicCache.Unlock()
 
@@ -184,8 +188,11 @@ func (c *Compiler) HandleDynamicVar(v ast.Var, dir string, e []string) (string, 
 		Env:       e,
 		Coreutils: c.Coreutils,
 	}
-	if err := execext.RunCommand(context.Background(), opts); err != nil {
-		return "", fmt.Errorf(`task: Command "%s" failed: %s`, opts.Command, err)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := execext.RunCommand(ctx, opts); err != nil {
+		return "", fmt.Errorf(`task: Command "%s" failed: %w`, opts.Command, err)
 	}
 
 	// Trim a single trailing newline from the result to make most command

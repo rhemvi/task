@@ -1,13 +1,18 @@
 package task
 
-func (e *Executor) acquireConcurrencyLimit() func() {
-	if e.concurrencySemaphore == nil {
-		return emptyFunc
-	}
+import "context"
 
-	e.concurrencySemaphore <- struct{}{}
-	return func() {
-		<-e.concurrencySemaphore
+func (e *Executor) acquireConcurrencyLimit(ctx context.Context) (func(), error) {
+	if e.concurrencySemaphore == nil {
+		return emptyFunc, ctx.Err()
+	}
+	select {
+	case e.concurrencySemaphore <- struct{}{}:
+		return func() {
+			<-e.concurrencySemaphore
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 

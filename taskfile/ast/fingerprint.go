@@ -13,6 +13,12 @@ func (t *Task) ReferencesFingerprintVar(kind string) bool {
 		return false
 	}
 
+	if r := t.Ready; r != nil && (stringReferencesFingerprintVar(r.TCP, name) ||
+		stringReferencesFingerprintVar(r.HTTP, name) ||
+		stringReferencesFingerprintVar(r.Cmd, name) ||
+		stringReferencesFingerprintVar(r.Log, name)) {
+		return true
+	}
 	for _, status := range t.Status {
 		if stringReferencesFingerprintVar(status, name) {
 			return true

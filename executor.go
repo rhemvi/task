@@ -27,6 +27,7 @@ type (
 	// An Executor is used for processing Taskfile(s) and executing the task(s)
 	// within them.
 	Executor struct {
+		Engine Engine
 		// Flags
 		Dir                 string
 		Entrypoint          string

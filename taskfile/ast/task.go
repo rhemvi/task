@@ -15,6 +15,7 @@ import (
 type Task struct {
 	Task          string `hash:"ignore"`
 	Cmds          []*Cmd
+	Ready         *Ready
 	Deps          []*Dep
 	Label         string
 	Desc          string
@@ -138,6 +139,7 @@ func (t *Task) UnmarshalYAML(node *yaml.Node) error {
 		var task struct {
 			Cmds          []*Cmd
 			Cmd           *Cmd
+			Ready         yaml.Node
 			Deps          []*Dep
 			Label         string
 			Desc          string
@@ -179,6 +181,19 @@ func (t *Task) UnmarshalYAML(node *yaml.Node) error {
 		} else {
 			t.Cmds = task.Cmds
 		}
+		if task.Ready.Kind != 0 {
+			if task.Ready.ShortTag() != "!!map" {
+				return errors.NewTaskfileDecodeError(nil, &task.Ready).WithMessage("ready must be an object")
+			}
+			t.Ready = &Ready{}
+			if err := task.Ready.Decode(t.Ready); err != nil {
+				return errors.NewTaskfileDecodeError(err, &task.Ready)
+			}
+			last := t.FinalCommand(nil)
+			if last == nil || strings.TrimSpace(last.Cmd) == "" {
+				return errors.NewTaskfileDecodeError(nil, &task.Ready).WithMessage("ready requires a final shell command")
+			}
+		}
 		t.Deps = task.Deps
 		t.Label = task.Label
 		t.Desc = task.Desc
@@ -214,6 +229,16 @@ func (t *Task) UnmarshalYAML(node *yaml.Node) error {
 	return errors.NewTaskfileDecodeError(nil, node).WithTypeMessage("task")
 }
 
+func (t *Task) FinalCommand(eligible func([]*Platform) bool) *Cmd {
+	for i := len(t.Cmds) - 1; i >= 0; i-- {
+		cmd := t.Cmds[i]
+		if cmd != nil && !cmd.Defer && (eligible == nil || eligible(cmd.Platforms)) {
+			return cmd
+		}
+	}
+	return nil
+}
+
 // DeepCopy creates a new instance of Task and copies
 // data by value from the source struct.
 func (t *Task) DeepCopy() *Task {
@@ -223,6 +248,7 @@ func (t *Task) DeepCopy() *Task {
 	c := &Task{
 		Task:                 t.Task,
 		Cmds:                 deepcopy.Slice(t.Cmds),
+		Ready:                deepcopy.Scalar(t.Ready),
 		Deps:                 deepcopy.Slice(t.Deps),
 		Label:                t.Label,
 		Desc:                 t.Desc,

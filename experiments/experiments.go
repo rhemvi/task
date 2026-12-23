@@ -37,6 +37,7 @@ func Parse(dir string) {
 }
 
 func ParseWithConfig(dir string, config *ast.TaskRC) {
+	xList = xList[:0]
 	// Read any .env files
 	readDotEnv(dir)
 	// Initialize the experiments

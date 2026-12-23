@@ -10,7 +10,6 @@ import (
 // TestCompletionShells keeps this in step with the scripts the root package serves.
 var completionShells = []string{"bash", "zsh", "fish", "powershell", "nu"}
 
-// Keep in sync with the help strings in internal/flags/flags.go.
 var flagEnums = map[string][]string{
 	"output":     {"interleaved", "group", "prefixed"},
 	"sort":       {"default", "alphanumeric", "none"},

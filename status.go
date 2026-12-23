@@ -10,12 +10,15 @@ import (
 // Status returns an error if any the of given tasks is not up-to-date
 func (e *Executor) Status(ctx context.Context, calls ...*Call) error {
 	for _, call := range calls {
-		t, err := e.CompiledTask(call)
+		t, err := e.compiledTask(ctx, call, !e.Dry)
 		if err != nil {
 			return err
 		}
 
-		isUpToDate, err := e.fingerprinter().UpToDate(ctx, t)
+		if e.Dry && len(t.Status) != 0 {
+			return fmt.Errorf(`task: cannot run status commands for %q in dry mode`, t.Name())
+		}
+		isUpToDate, err := e.newFingerprinter(true).UpToDate(ctx, t)
 		if err != nil {
 			return err
 		}

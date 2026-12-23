@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,7 +26,10 @@ import (
 const defaultWaitTime = 100 * time.Millisecond
 
 // watchTasks start watching the given tasks
-func (e *Executor) watchTasks(calls ...*Call) error {
+func (e *Executor) watchTasks(parent context.Context, calls ...*Call) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	tasks := make([]string, len(calls))
 	for i, c := range calls {
 		tasks[i] = c.Task
@@ -33,17 +37,37 @@ func (e *Executor) watchTasks(calls ...*Call) error {
 
 	e.Logger.Errf(logger.Green, "task: Started watching for tasks: %s\n", strings.Join(tasks, ", "))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	for _, c := range calls {
-		go func() {
-			err := e.RunTask(ctx, c)
-			if err == nil {
-				e.Logger.Errf(logger.Green, "task: task \"%s\" finished running\n", c.Task)
-			} else if !isContextError(err) {
-				e.Logger.Errf(logger.Red, "%v\n", err)
-			}
-		}()
+	if e.Engine == nil {
+		var stop context.CancelFunc
+		parent, stop = signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+		defer stop()
 	}
+	parent, fail := context.WithCancelCause(parent)
+	defer fail(nil)
+	var running sync.WaitGroup
+	start := func(ctx context.Context) context.CancelFunc {
+		ctx, cancel := context.WithCancel(ctx)
+		for _, c := range calls {
+			call := *c
+			call.Vars = c.Vars.DeepCopy()
+			running.Go(func() {
+				err := e.RunTask(ctx, &call)
+				if err == nil {
+					e.Logger.Errf(logger.Green, "task: task \"%s\" finished running\n", call.Task)
+				} else if _, requiresEngine := errors.AsType[*ReadinessRequiresEngineError](err); requiresEngine {
+					fail(err)
+				} else if !isContextError(err) {
+					e.Logger.Errf(logger.Red, "%v\n", err)
+				}
+			})
+		}
+		return cancel
+	}
+	cancel := start(parent)
+	defer func() {
+		cancel()
+		running.Wait()
+	}()
 
 	var waitTime time.Duration
 	switch {
@@ -61,88 +85,61 @@ func (e *Executor) watchTasks(calls ...*Call) error {
 
 	broker, err := fsbroker.NewFSBroker(config)
 	if err != nil {
-		cancel()
 		return err
 	}
 	defer broker.Stop()
-
-	closeOnInterrupt(broker)
 
 	e.watchedDirs = xsync.NewMap[string, bool]()
 
 	broker.Start()
 
-	go func() {
-		for {
-			select {
-			case action, ok := <-broker.Next():
-				if !ok {
-					cancel()
-					return
-				}
-
-				actions := e.filterWatchActions(broker, drainActions(broker, action))
-				if len(actions) == 0 {
-					continue
-				}
-
-				files, err := e.collectSources(calls)
-				if err != nil {
-					e.Logger.Errf(logger.Red, "%v\n", err)
-					continue
-				}
-
-				if !slices.ContainsFunc(actions, func(a *fsbroker.FSAction) bool {
-					return isRelevantWatchAction(a, files)
-				}) {
-					for _, a := range actions {
-						relPath, _ := filepath.Rel(e.Dir, a.Subject.Path)
-						e.Logger.VerboseErrf(logger.Magenta, "task: skipped for file not in sources: %s\n", relPath)
-					}
-					continue
-				}
-
-				cancel()
-				ctx, cancel = context.WithCancel(context.Background())
-
-				e.Compiler.ResetCache()
-
-				for _, c := range calls {
-					go func(ctx context.Context, c *Call) {
-						err := e.RunTask(ctx, c)
-						if err == nil {
-							e.Logger.Errf(logger.Green, "task: task \"%s\" finished running\n", c.Task)
-						} else if !isContextError(err) {
-							e.Logger.Errf(logger.Red, "%v\n", err)
-						}
-					}(ctx, c)
-				}
-			case err, ok := <-broker.Error():
-				switch {
-				case !ok:
-					cancel()
-					return
-				default:
-					e.Logger.Errf(logger.Red, "%v\n", err)
-				}
-			}
-		}
-	}()
-
-	go func() {
-		// NOTE(@andreynering): New files can be created in directories
-		// that were previously empty, so we need to check for new dirs
-		// from time to time.
-		for {
-			if err := e.registerWatchedDirs(broker, calls...); err != nil {
+	refresh := time.NewTimer(0)
+	defer refresh.Stop()
+	for {
+		select {
+		case <-parent.Done():
+			return context.Cause(parent)
+		case <-refresh.C:
+			if err := e.registerWatchedDirs(parent, broker, calls...); err != nil {
 				e.Logger.Errf(logger.Red, "%v\n", err)
 			}
-			time.Sleep(5 * time.Second)
-		}
-	}()
+			refresh.Reset(5 * time.Second)
+		case action, ok := <-broker.Next():
+			if !ok {
+				return nil
+			}
 
-	<-make(chan struct{})
-	return nil
+			actions := e.filterWatchActions(broker, drainActions(broker, action))
+			if len(actions) == 0 {
+				continue
+			}
+
+			files, err := e.collectSources(parent, calls)
+			if err != nil {
+				e.Logger.Errf(logger.Red, "%v\n", err)
+				continue
+			}
+
+			if !slices.ContainsFunc(actions, func(a *fsbroker.FSAction) bool {
+				return isRelevantWatchAction(a, files)
+			}) {
+				for _, a := range actions {
+					relPath, _ := filepath.Rel(e.Dir, a.Subject.Path)
+					e.Logger.VerboseErrf(logger.Magenta, "task: skipped for file not in sources: %s\n", relPath)
+				}
+				continue
+			}
+
+			cancel()
+			e.Compiler.ResetCache()
+			cancel = start(withExecutionGraph(parent))
+		case err, ok := <-broker.Error():
+			if !ok {
+				return nil
+			}
+			e.Logger.Errf(logger.Red, "%v\n", err)
+		}
+	}
 }
 
 func isContextError(err error) bool {
@@ -151,16 +148,6 @@ func isContextError(err error) bool {
 	}
 
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-}
-
-func closeOnInterrupt(broker *fsbroker.FSBroker) {
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-ch
-		broker.Stop()
-		os.Exit(0)
-	}()
 }
 
 // drainActions returns the given action along with any other action that is
@@ -222,8 +209,8 @@ func isRelevantWatchAction(action *fsbroker.FSAction, files []string) bool {
 	return slices.Contains(files, filepath.ToSlash(action.Subject.Path))
 }
 
-func (e *Executor) registerWatchedDirs(broker *fsbroker.FSBroker, calls ...*Call) error {
-	files, err := e.collectSources(calls)
+func (e *Executor) registerWatchedDirs(ctx context.Context, broker *fsbroker.FSBroker, calls ...*Call) error {
+	files, err := e.collectSources(ctx, calls)
 	if err != nil {
 		return err
 	}
@@ -283,10 +270,10 @@ func ShouldIgnore(path string) bool {
 	return false
 }
 
-func (e *Executor) collectSources(calls []*Call) ([]string, error) {
+func (e *Executor) collectSources(ctx context.Context, calls []*Call) ([]string, error) {
 	var sources []string
 
-	err := e.traverse(calls, func(task *ast.Task) error {
+	err := e.traverse(ctx, calls, make(map[string]bool), func(task *ast.Task) error {
 		files, err := fingerprint.Globs(task.Dir, task.Sources, task.ShouldUseGitignore())
 		if err != nil {
 			return err
@@ -300,26 +287,34 @@ func (e *Executor) collectSources(calls []*Call) ([]string, error) {
 
 type traverseFunc func(*ast.Task) error
 
-func (e *Executor) traverse(calls []*Call, yield traverseFunc) error {
+func (e *Executor) traverse(ctx context.Context, calls []*Call, active map[string]bool, yield traverseFunc) error {
 	for _, c := range calls {
-		task, err := e.CompiledTask(c)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		task, err := e.compiledTask(ctx, c, true)
 		if err != nil {
 			return err
 		}
+		if active[task.FullName] {
+			return fmt.Errorf("task: cyclic dependency on %q", task.FullName)
+		}
+		active[task.FullName] = true
 		for _, dep := range task.Deps {
 			if dep.Task != "" {
-				if err := e.traverse([]*Call{{Task: dep.Task, Vars: dep.Vars}}, yield); err != nil {
+				if err := e.traverse(ctx, []*Call{{Task: dep.Task, Vars: dep.Vars}}, active, yield); err != nil {
 					return err
 				}
 			}
 		}
 		for _, cmd := range task.Cmds {
 			if cmd.Task != "" {
-				if err := e.traverse([]*Call{{Task: cmd.Task, Vars: cmd.Vars}}, yield); err != nil {
+				if err := e.traverse(ctx, []*Call{{Task: cmd.Task, Vars: cmd.Vars}}, active, yield); err != nil {
 					return err
 				}
 			}
 		}
+		delete(active, task.FullName)
 		if err := yield(task); err != nil {
 			return err
 		}

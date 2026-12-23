@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"os"
@@ -34,12 +35,12 @@ func (e *Executor) shouldTaskUseGitignore(t *ast.Task) bool {
 // CompiledTask returns a copy of a task, but replacing variables in almost all
 // properties using the Go template package.
 func (e *Executor) CompiledTask(call *Call) (*ast.Task, error) {
-	return e.compiledTask(call, true)
+	return e.compiledTask(context.Background(), call, !e.Dry)
 }
 
 // FastCompiledTask is like CompiledTask, but it skippes dynamic variables.
 func (e *Executor) FastCompiledTask(call *Call) (*ast.Task, error) {
-	return e.compiledTask(call, false)
+	return e.compiledTask(context.Background(), call, false)
 }
 
 func (e *Executor) CompiledTaskForTaskList(call *Call) (*ast.Task, error) {
@@ -71,6 +72,7 @@ func (e *Executor) CompiledTaskForTaskList(call *Call) (*ast.Task, error) {
 
 	return &ast.Task{
 		Task:                 origTask.Task,
+		Ready:                compileReady(origTask.Ready, cache),
 		Label:                templater.Replace(origTask.Label, cache),
 		Desc:                 templater.Replace(origTask.Desc, cache),
 		Prompt:               templater.Replace(origTask.Prompt, cache),
@@ -103,18 +105,25 @@ func (e *Executor) CompiledTaskForTaskList(call *Call) (*ast.Task, error) {
 	}, nil
 }
 
-func (e *Executor) compiledTask(call *Call, evaluateShVars bool) (*ast.Task, error) {
+func compileReady(r *ast.Ready, cache *templater.Cache) *ast.Ready {
+	if r == nil {
+		return nil
+	}
+	ready := *r
+	ready.TCP = templater.Replace(r.TCP, cache)
+	ready.HTTP = templater.Replace(r.HTTP, cache)
+	ready.Cmd = templater.Replace(r.Cmd, cache)
+	ready.Log = templater.Replace(r.Log, cache)
+	return &ready
+}
+
+func (e *Executor) compiledTask(ctx context.Context, call *Call, evaluateShVars bool) (*ast.Task, error) {
 	origTask, err := e.GetTask(call)
 	if err != nil {
 		return nil, err
 	}
 
-	var vars *ast.Vars
-	if evaluateShVars {
-		vars, err = e.Compiler.GetVariables(origTask, call)
-	} else {
-		vars, err = e.Compiler.FastGetVariables(origTask, call)
-	}
+	vars, err := e.Compiler.getVariables(ctx, origTask, call, evaluateShVars)
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +223,7 @@ func (e *Executor) compiledTask(call *Call, evaluateShVars bool) (*ast.Task, err
 				new.Env.Set(k, ast.Var{Value: v.Value})
 				continue
 			}
-			static, err := e.Compiler.HandleDynamicVar(v, new.Dir, env.GetFromVars(new.Env))
+			static, err := e.Compiler.handleDynamicVar(ctx, v, new.Dir, env.GetFromVars(new.Env))
 			if err != nil {
 				return nil, err
 			}
@@ -243,6 +252,7 @@ func (e *Executor) compiledTask(call *Call, evaluateShVars bool) (*ast.Task, err
 		}
 	}
 
+	new.Ready = compileReady(origTask.Ready, cache)
 	if len(origTask.Cmds) > 0 {
 		new.Cmds = make([]*ast.Cmd, 0, len(origTask.Cmds))
 		for _, cmd := range origTask.Cmds {
@@ -358,6 +368,16 @@ func (e *Executor) compiledTask(call *Call, evaluateShVars bool) (*ast.Task, err
 	// We only care about templater errors if we are evaluating shell variables
 	if evaluateShVars && cache.Err() != nil {
 		return &new, cache.Err()
+	}
+
+	if evaluateShVars && new.Ready != nil {
+		if err := new.Ready.Validate(); err != nil {
+			return nil, fmt.Errorf("task: %q: %w", fullName, err)
+		}
+		last := new.FinalCommand(shouldRunOnCurrentPlatform)
+		if last == nil || strings.TrimSpace(last.Cmd) == "" {
+			return nil, fmt.Errorf("task: %q: ready requires a final shell command on the current platform", fullName)
+		}
 	}
 
 	return &new, nil
