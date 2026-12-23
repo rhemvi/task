@@ -233,9 +233,16 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) (result error) {
 
 	report = false
 	if err = e.startExecution(ctx, t, func(ctx context.Context) (outcome error) {
-		blocked := false
+		var blocked, upToDate bool
+		var announcement string
 		if e.Engine != nil && !e.Dry {
-			defer func() { e.finishTask(ctx, t.FullName, blocked, outcome) }()
+			defer func() {
+				if upToDate && ctx.Err() == nil {
+					e.Engine.State(t.FullName, "up-to-date", announcement)
+					return
+				}
+				e.finishTask(ctx, t.FullName, blocked, outcome)
+			}()
 			if len(t.Deps) != 0 {
 				names := make([]string, len(t.Deps))
 				for i, dep := range t.Deps {
@@ -261,18 +268,20 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) (result error) {
 				return err
 			}
 
-			upToDate, err := e.fingerprinter().UpToDate(ctx, t)
+			current, err := e.fingerprinter().UpToDate(ctx, t)
 			if err != nil {
 				return err
 			}
 
-			if upToDate && preCondMet {
+			upToDate = current && preCondMet
+			if upToDate {
 				if e.Verbose || (!call.Silent && !t.IsSilent() && !e.Taskfile.Silent && !e.Silent) {
 					name := t.Name()
 					if e.OutputStyle.Name == "prefixed" {
 						name = t.Prefix
 					}
-					e.Logger.Errf(logger.Magenta, "task: Task %q is up to date\n", name)
+					announcement = fmt.Sprintf("task: Task %q is up to date", name)
+					e.Logger.Errf(logger.Magenta, "%s\n", announcement)
 				}
 				return nil
 			}

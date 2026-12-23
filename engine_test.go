@@ -35,7 +35,7 @@ func (r *recordingEngine) Execute(_ context.Context, cmd Command) error {
 func (r *recordingEngine) State(name, state, detail string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if state == "waiting" {
+	if state == "waiting" || state == "up-to-date" && detail != "" {
 		state += ":" + detail
 	}
 	r.states = append(r.states, name+" "+state)
@@ -79,6 +79,55 @@ func TestEngineCommandAnnouncements(t *testing.T) {
 	}
 	if len(engine.commands) != 2 || engine.commands[0].Announcement != "task: [Deploy] echo *****" || engine.commands[1].Announcement != "" {
 		t.Fatalf("unexpected announcements: %v", engine.commands)
+	}
+}
+
+func TestEngineUpToDate(t *testing.T) {
+	e, engine := taskExecutor(t, `tasks:
+  frontend:install:
+    sources: [package.json, package-lock.json]
+    generates: [vite]
+    cmd: install
+  cached:
+    label: Cached build
+    prefix: build
+    status: ['true']
+    cmd: rebuild
+  skipped:
+    if: 'false'
+    cmd: skipped
+`)
+	for _, file := range []string{"package.json", "package-lock.json"} {
+		if err := os.WriteFile(filepath.Join(e.Dir, file), []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	engine.run = func(Command) error {
+		return os.WriteFile(filepath.Join(e.Dir, "vite"), nil, 0600)
+	}
+	if err := e.Setup(); err != nil {
+		t.Fatal(err)
+	}
+	run := func(name, want string) {
+		t.Helper()
+		engine.states = nil
+		if err := e.Run(t.Context(), &Call{Task: name}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(engine.states, []string{name + " " + want}) {
+			t.Fatalf("%s: got %v, want %s", name, engine.states, want)
+		}
+	}
+	run("frontend:install", "completed")
+	run("frontend:install", `up-to-date:task: Task "frontend:install" is up to date`)
+	run("skipped", "completed")
+	run("cached", `up-to-date:task: Task "Cached build" is up to date`)
+	e.OutputStyle.Name = "prefixed"
+	run("cached", `up-to-date:task: Task "build" is up to date`)
+	e.Silent = true
+	run("frontend:install", "up-to-date")
+	if len(engine.commands) != 1 || engine.commands[0].Script != "install" {
+		t.Fatalf("unexpected commands: %v", engine.commands)
 	}
 }
 
