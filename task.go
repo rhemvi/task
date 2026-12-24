@@ -509,6 +509,9 @@ func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i in
 		reacquire := e.releaseConcurrencyLimit()
 		defer reacquire()
 
+		if e.Engine != nil && !e.Dry && !cmd.Defer {
+			e.Engine.State(t.FullName, "waiting", cmd.Task)
+		}
 		err := e.RunTask(ctx, &Call{Task: cmd.Task, Vars: cmd.Vars, Silent: cmd.Silent, Indirect: true})
 		if err != nil && timedOut(ctx, timeout) {
 			err = timeout

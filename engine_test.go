@@ -82,6 +82,36 @@ func TestEngineCommandAnnouncements(t *testing.T) {
 	}
 }
 
+func TestEngineNestedWaiting(t *testing.T) {
+	e, engine := taskExecutor(t, `tasks:
+  deploy: {cmds: [{task: build}]}
+  build:
+    label: Display name
+    vars: {TARGET: compile}
+    cmds:
+      - task: skipped
+        if: 'false'
+      - task: '{{.TARGET}}'
+  skipped: {cmd: unexpected}
+  compile: {cmd: compile}
+`)
+	if err := e.Setup(); err != nil {
+		t.Fatal(err)
+	}
+	engine.run = func(c Command) error {
+		if c.Task != "compile" || !slices.Equal(engine.states, []string{"deploy waiting:build", "build waiting:compile"}) {
+			t.Errorf("unexpected task or pending parents: %s, %v", c.Task, engine.states)
+		}
+		return interp.ExitStatus(7)
+	}
+	if err := e.Run(t.Context(), &Call{Task: "deploy"}); !errors.Is(err, interp.ExitStatus(7)) {
+		t.Fatalf("got %v, want nested exit 7", err)
+	}
+	if !slices.Equal(engine.states, []string{"deploy waiting:build", "build waiting:compile", "compile failed", "build failed", "deploy failed"}) {
+		t.Fatalf("nested failure left incorrect parent states: %v", engine.states)
+	}
+}
+
 func TestEngineUpToDate(t *testing.T) {
 	e, engine := taskExecutor(t, `tasks:
   frontend:install:
