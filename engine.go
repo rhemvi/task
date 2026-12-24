@@ -24,6 +24,7 @@ type serviceEngine interface {
 type Command struct {
 	Task                string
 	Announcement        string `json:"-"`
+	IgnoreError         bool   `json:"-"`
 	Script              string
 	Dir                 string
 	Env                 []string

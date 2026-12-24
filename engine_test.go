@@ -82,6 +82,37 @@ func TestEngineCommandAnnouncements(t *testing.T) {
 	}
 }
 
+func TestEngineCommandErrorPolicy(t *testing.T) {
+	e, engine := taskExecutor(t, `tasks:
+  cleanup:
+    ignore_error: true
+    cmds: ['cleanup']
+  deploy:
+    cmds:
+      - task: cleanup
+      - cmd: optional
+        ignore_error: true
+        silent: true
+      - required
+`)
+	if err := e.Setup(); err != nil {
+		t.Fatal(err)
+	}
+	engine.run = func(c Command) error {
+		if c.Script == "required" {
+			return interp.ExitStatus(15)
+		}
+		return interp.ExitStatus(13)
+	}
+	if err := e.Run(t.Context(), &Call{Task: "deploy"}); !errors.Is(err, interp.ExitStatus(15)) {
+		t.Fatalf("got %v, want the required command's exit", err)
+	}
+	cmds := engine.commands
+	if len(cmds) != 3 || !cmds[0].IgnoreError || !cmds[1].IgnoreError || cmds[2].IgnoreError {
+		t.Fatalf("incorrect error policies: %v", cmds)
+	}
+}
+
 func TestEngineNestedWaiting(t *testing.T) {
 	e, engine := taskExecutor(t, `tasks:
   deploy: {cmds: [{task: build}]}

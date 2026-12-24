@@ -551,6 +551,7 @@ func (e *Executor) runCommand(ctx context.Context, t *ast.Task, call *Call, i in
 		command := Command{
 			Task:         t.FullName,
 			Announcement: announcement,
+			IgnoreError:  cmd.IgnoreError || t.IgnoreError || cmd.Defer,
 			Script:       cmd.Cmd,
 			Dir:          t.Dir,
 			Env:          env.Get(t),
