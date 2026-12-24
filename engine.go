@@ -17,6 +17,10 @@ type Engine interface {
 	State(name, state, detail string)
 }
 
+type serviceEngine interface {
+	PrepareService(ctx context.Context, name string) (prepare bool, err error)
+}
+
 type Command struct {
 	Task                string
 	Announcement        string `json:"-"`

@@ -307,8 +307,18 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) (result error) {
 
 		var deferredExitCode uint8
 		final := t.FinalCommand(shouldRunOnCurrentPlatform)
+		prepare := true
+		if services, ok := e.Engine.(serviceEngine); ok && t.Ready != nil && !e.Dry {
+			prepare, err = services.PrepareService(ctx, t.FullName)
+			if err != nil {
+				return err
+			}
+		}
 
 		for i := range t.Cmds {
+			if !prepare && t.Cmds[i] != final {
+				continue
+			}
 			if t.Cmds[i].Defer {
 				defer e.runDeferred(ctx, t, call, i, t.Vars, &deferredExitCode)
 				continue
